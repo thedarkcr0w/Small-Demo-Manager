@@ -174,7 +174,11 @@ where
         for class in class_info.classes {
             let class_id = class.class_id();
             let network_name = class.network_name();
-            let serializer = self.context.serializers[network_name].clone();
+            let Some(serializer) = self.context.serializers.get(network_name).cloned() else {
+                return Err(ParserError::CorruptData(format!(
+                    "class {network_name} has no serializer"
+                )));
+            };
             let class = Rc::new(Class::new(class_id, network_name.into(), serializer));
 
             self.context.classes.classes_vec.push(class.clone());
@@ -238,8 +242,14 @@ where
 
     fn dem_full_packet(&mut self, full_packet: CDemoFullPacket) -> Result<(), ParserError> {
         if self.context.last_full_packet_tick == u32::MAX || self.skip_deltas {
-            self.dem_string_tables(full_packet.string_table.unwrap())?;
-            self.dem_packet(full_packet.packet.unwrap())?;
+            let (Some(string_table), Some(packet)) = (full_packet.string_table, full_packet.packet)
+            else {
+                return Err(ParserError::CorruptData(
+                    "full packet without string tables or entity snapshot".into(),
+                ));
+            };
+            self.dem_string_tables(string_table)?;
+            self.dem_packet(packet)?;
         }
 
         self.context.last_full_packet_tick = self.context.tick;
@@ -261,10 +271,11 @@ where
                 x.items[i].key = item.str().to_string();
                 x.items[i].value = Rc::new(item.data().to_vec()).into();
                 if table.table_name() == "instancebaseline" {
-                    self.context.baselines.add_baseline(
-                        item.str().parse().unwrap_or(-1),
-                        x.items[i].value.as_ref().unwrap().clone(),
-                    );
+                    if let Some(value) = &x.items[i].value {
+                        self.context
+                            .baselines
+                            .add_baseline(item.str().parse().unwrap_or(-1), value.clone());
+                    }
                 }
             }
         }

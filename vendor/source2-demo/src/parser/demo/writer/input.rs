@@ -39,6 +39,12 @@ where
         let compressed = cmd & EDemoCommands::DemIsCompressed as i32 != 0;
         let msg_type = EDemoCommands::try_from(cmd & !(EDemoCommands::DemIsCompressed as i32))?;
         let raw_payload = self.parser.reader.read_bytes(size);
+        if raw_payload.len() != size as usize {
+            return Err(ParserError::Truncated {
+                needed: u64::from(size),
+                available: raw_payload.len() as u64,
+            });
+        }
 
         Ok(Some(RawDemoMessage {
             msg_type,
@@ -51,8 +57,7 @@ where
 
     pub(crate) fn decode_raw_payload(message: &RawDemoMessage) -> Result<Vec<u8>, ParserError> {
         if message.compressed {
-            let mut decoder = snap::raw::Decoder::new();
-            Ok(decoder.decompress_vec(message.raw_payload.as_slice())?)
+            crate::stream::decompress_snappy(message.raw_payload.as_slice())
         } else {
             Ok(message.raw_payload.clone())
         }

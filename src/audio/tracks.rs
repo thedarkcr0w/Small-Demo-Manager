@@ -18,11 +18,14 @@ struct Input {
     path: PathBuf,
 }
 
+/// Every file and directory created is appended to `created` before it is
+/// written, so the caller can remove a track that was not finished.
 pub(super) fn render(
     root: &Path,
     clips: &[Clip],
     everyone: bool,
     cancel: &AtomicBool,
+    created: &mut Vec<PathBuf>,
 ) -> Result<Vec<Clip>> {
     let segments: Vec<_> = clips
         .iter()
@@ -33,15 +36,13 @@ pub(super) fn render(
     }
     let mut tracks = Vec::new();
     if everyone {
-        tracks.push(mix(
-            root,
-            &segments,
-            "everyone",
-            "Everyone",
-            None,
-            ClipKind::Everyone,
-            cancel,
-        )?);
+        let track = Track {
+            name: "everyone",
+            label: "Everyone",
+            steam: None,
+            kind: ClipKind::Everyone,
+        };
+        tracks.push(mix(root, &segments, track, cancel, created)?);
     }
     let mut speakers = BTreeMap::<&str, Vec<&Clip>>::new();
     for clip in segments {
@@ -51,15 +52,13 @@ pub(super) fn render(
     }
     for (steam, clips) in speakers {
         let name = format!("player_{}", files::short_hash(steam.as_bytes()));
-        tracks.push(mix(
-            root,
-            &clips,
-            &name,
-            &clips[0].player,
-            Some(steam),
-            ClipKind::PlayerTrack,
-            cancel,
-        )?);
+        let track = Track {
+            name: &name,
+            label: &clips[0].player,
+            steam: Some(steam),
+            kind: ClipKind::PlayerTrack,
+        };
+        tracks.push(mix(root, &clips, track, cancel, created)?);
     }
     Ok(tracks)
 }
@@ -78,15 +77,28 @@ fn open(path: &Path) -> Result<hound::WavReader<BufReader<File>>> {
     Ok(reader)
 }
 
+/// One combined track to write.
+struct Track<'a> {
+    /// File name without extension.
+    name: &'a str,
+    label: &'a str,
+    steam: Option<&'a str>,
+    kind: ClipKind,
+}
+
 fn mix(
     root: &Path,
     clips: &[&Clip],
-    name: &str,
-    label: &str,
-    steam: Option<&str>,
-    kind: ClipKind,
+    track: Track<'_>,
     cancel: &AtomicBool,
+    created: &mut Vec<PathBuf>,
 ) -> Result<Clip> {
+    let Track {
+        name,
+        label,
+        steam,
+        kind,
+    } = track;
     let mut inputs = Vec::with_capacity(clips.len());
     for clip in clips {
         ensure!(!cancel.load(Ordering::Relaxed), "Operation cancelled");
@@ -125,8 +137,12 @@ fn mix(
         "Voice track exceeds the six-hour WAV safety limit"
     );
     let directory = root.join("tracks");
+    if !directory.exists() {
+        created.push(directory.clone());
+    }
     fs::create_dir_all(&directory)?;
     let path = files::unique_path(&directory, &format!("{name}.wav"));
+    created.push(path.clone());
     let output = File::options().write(true).create_new(true).open(&path)?;
     let mut writer = hound::WavWriter::new(
         BufWriter::new(output),
@@ -276,7 +292,14 @@ mod tests {
             clip(root.path(), "c", 1.0, "first", &[7_000]),
         ];
         let before = files::hash_file(&clips[0].path).expect("hash");
-        let tracks = render(root.path(), &clips, true, &AtomicBool::new(false)).expect("render");
+        let tracks = render(
+            root.path(),
+            &clips,
+            true,
+            &AtomicBool::new(false),
+            &mut vec![],
+        )
+        .expect("render");
         assert_eq!(tracks.len(), 3);
         let everyone = tracks
             .iter()
@@ -298,8 +321,14 @@ mod tests {
             everyone.peaks,
             super::super::waveform(&samples(everyone), 64)
         );
-        let repeated =
-            render(root.path(), &clips, true, &AtomicBool::new(false)).expect("no overwrite");
+        let repeated = render(
+            root.path(),
+            &clips,
+            true,
+            &AtomicBool::new(false),
+            &mut vec![],
+        )
+        .expect("no overwrite");
         assert_ne!(everyone.path, repeated[0].path);
         assert_eq!(samples(everyone), [1_000, 2_000, 4_000, 5_000, 7_000]);
     }
@@ -308,9 +337,25 @@ mod tests {
     fn player_extraction_does_not_mislabel_a_partial_mix_as_everyone() {
         let root = tempfile::tempdir().expect("dir");
         let clips = vec![clip(root.path(), "a", 0.0, "first", &[100, -100])];
-        let tracks = render(root.path(), &clips, false, &AtomicBool::new(false)).expect("player");
+        let tracks = render(
+            root.path(),
+            &clips,
+            false,
+            &AtomicBool::new(false),
+            &mut vec![],
+        )
+        .expect("player");
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].kind, ClipKind::PlayerTrack);
-        assert!(render(root.path(), &clips, true, &AtomicBool::new(true)).is_err());
+        assert!(
+            render(
+                root.path(),
+                &clips,
+                true,
+                &AtomicBool::new(true),
+                &mut vec![]
+            )
+            .is_err()
+        );
     }
 }

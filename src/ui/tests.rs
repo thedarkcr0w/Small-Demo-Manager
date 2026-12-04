@@ -591,3 +591,75 @@ fn a_recorded_communication_mute_is_badged_in_the_team_card() {
         "only the muted player carries the badge: {texts:?}"
     );
 }
+
+#[test]
+fn a_partly_read_demo_says_so_once_and_keeps_its_other_warnings() {
+    let mut h = harness();
+    let reason = "The file is cut off at byte 9000 (after tick 640): a command needs more bytes than remain. Everything before that was read.";
+    let demo = Demo {
+        id: "cut".into(),
+        path: PathBuf::from("cut.dem"),
+        available: true,
+        parsed: Some(MatchData {
+            tick_interval: Some(1.0 / 64.0),
+            players: vec![Player {
+                name: "Someone".into(),
+                team: Some(0),
+                ..Default::default()
+            }],
+            warnings: vec![
+                format!("Only part of this demo could be read. {reason}"),
+                "No final metadata block recorded".into(),
+            ],
+            partial: Some(PartialRead {
+                kind: PartialKind::Truncated,
+                reason: reason.into(),
+                last_tick: 640,
+                file_fraction: 0.5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    h.app.selected = Some(demo.id.clone());
+    h.app
+        .store
+        .as_mut()
+        .expect("store")
+        .library
+        .demos
+        .insert(demo.id.clone(), demo);
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let mut clock = 0.0;
+    let mut output = None;
+    for _ in 0..2 {
+        output = Some(frame(&ctx, &mut clock, vec![], &mut |ui| h.app.details(ui)));
+    }
+    let texts: Vec<String> = output
+        .expect("frames ran")
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "PARTIAL"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "The end of this demo is missing"));
+    assert!(
+        texts.iter().any(|t| t.contains("up to 0:10")),
+        "640 ticks at 64 tick is 10 seconds: {texts:?}"
+    );
+    assert!(texts.iter().any(|t| t.contains(" 50%")), "{texts:?}");
+    assert_eq!(texts.iter().filter(|t| t.contains("byte 9000")).count(), 1);
+    // The list under the match (below this test window's fold) drops only the
+    // warning the notice repeats.
+    let store = h.app.store.as_ref().expect("store");
+    let game = store.library.demos["cut"].parsed.as_ref().expect("parsed");
+    assert_eq!(
+        views::shown_warnings(game).collect::<Vec<_>>(),
+        ["No final metadata block recorded"]
+    );
+}

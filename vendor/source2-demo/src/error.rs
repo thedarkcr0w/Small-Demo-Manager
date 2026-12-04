@@ -85,6 +85,19 @@ pub enum ParserError {
         table_id: usize,
     },
 
+    /// A demo command, or data inside one, ends before its declared length
+    #[error("Truncated demo data: {needed} bytes declared, {available} available")]
+    Truncated {
+        /// Bytes the stream declared.
+        needed: u64,
+        /// Bytes that were actually there.
+        available: u64,
+    },
+
+    /// Demo data that cannot be what a recorder wrote
+    #[error("Corrupt demo data: {0}")]
+    CorruptData(String),
+
     /// File is not a valid Source 2 demo
     #[error("Supports only Source 2 replays")]
     WrongMagic,
@@ -181,6 +194,10 @@ pub enum StringTableError {
     /// String table not found with the given name
     #[error("String table not found for the given name {0}")]
     TableNotFoundByName(String),
+
+    /// String table data that cannot be what a recorder wrote
+    #[error("Corrupt string table {0}: {1}")]
+    CorruptEntry(String, String),
 
     /// String table row not found at the given index
     #[error("String table entry not found for the given index {0} ({1})")]

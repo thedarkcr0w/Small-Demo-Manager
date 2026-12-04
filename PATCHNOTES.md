@@ -1,5 +1,16 @@
 # Patch Notes
 
+## 04.12.2026 — 2.3.0
+
+### [ DEMOS ]
+- Damaged, cut-off and unfinished demos are read as far as they go instead of failing with "Parse failed". They are marked "Partial", and the match view says what is missing and how much of the file was read.
+- Damaged stretches in the middle of a demo are skipped: reading picks up again at the next full snapshot, so the final score and stats are still read.
+- Extra data after the end of a recording, and demo sections this version doesn't recognise, are skipped.
+- A decoder crash on a broken file no longer throws away the match data read before it.
+- Voice is extracted from the readable parts of a damaged demo.
+- Damaged demos can be imported, copied, moved and renamed. Only files with nothing usable in them still fail.
+- Demos are read again once when opened, so cut-off demos you have already opened get marked.
+
 ## 19.11.2026 — 2.2.0
 
 ### [ DEMOS ]

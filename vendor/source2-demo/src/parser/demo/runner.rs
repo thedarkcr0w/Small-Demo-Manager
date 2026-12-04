@@ -197,7 +197,9 @@ where
                     message.msg_type = EDemoCommands::DemStringTables;
                     message.buf = CDemoFullPacket::decode(message.buf.as_slice())?
                         .string_table
-                        .unwrap()
+                        .ok_or_else(|| {
+                            ParserError::CorruptData("full packet without string tables".into())
+                        })?
                         .encode_to_vec();
                 }
 

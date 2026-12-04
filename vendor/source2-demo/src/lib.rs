@@ -18,6 +18,8 @@ mod string_table;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_damaged;
 
 /// Reader types used by advanced parser integrations.
 ///
@@ -25,6 +27,7 @@ mod tests;
 /// [`Parser::from_reader`]. These re-exports are primarily for wrappers that
 /// need to store a concrete parser type.
 pub mod reader {
+    pub use crate::stream::decompress_snappy;
     pub(crate) use crate::stream::reader::{
         BitsReader, FieldPathCodec, FieldReader, MessageReader, ReplayInfoReader,
     };

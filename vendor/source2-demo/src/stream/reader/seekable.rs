@@ -10,6 +10,8 @@ pub struct SeekableReader<R: Read + Seek> {
     read_position: usize,
     bytes_in_buffer: usize,
     bytes_read_total: usize,
+    /// Length of the underlying stream, so no read is sized past its end.
+    stream_len: u64,
     lookahead_buffer: u64,
     lookahead_bit_count: u32,
     string_buffer: [u8; 512],
@@ -19,6 +21,8 @@ const BUFFER_SIZE: usize = 65536;
 
 impl<R: Read + Seek> SeekableReader<R> {
     pub fn new(mut stream: R) -> std::io::Result<Self> {
+        let stream_len = stream.seek(SeekFrom::End(0))?;
+        stream.seek(SeekFrom::Start(0))?;
         let mut buffer = vec![0u8; BUFFER_SIZE];
         let buffer_len = stream.read(&mut buffer)?;
 
@@ -28,6 +32,7 @@ impl<R: Read + Seek> SeekableReader<R> {
             read_position: 0,
             bytes_in_buffer: buffer_len,
             bytes_read_total: 0,
+            stream_len,
             lookahead_buffer: 0,
             lookahead_bit_count: 0,
             string_buffer: [0; 512],
@@ -35,6 +40,13 @@ impl<R: Read + Seek> SeekableReader<R> {
 
         reader.refill();
         Ok(reader)
+    }
+
+    /// Bytes between the read position and the end of the stream.
+    pub(crate) fn unread_bytes(&self) -> u64 {
+        let position =
+            (self.bytes_read_total as u64).saturating_sub(u64::from(self.lookahead_bit_count / 8));
+        self.stream_len.saturating_sub(position)
     }
 
     fn refill_internal_buffer(&mut self) -> std::io::Result<usize> {
@@ -123,6 +135,10 @@ impl<R: Read + Seek> BitsReader for SeekableReader<R> {
 
     #[inline(always)]
     fn read_bytes(&mut self, amount: u32) -> Vec<u8> {
+        // A length read from a damaged or unfinished demo must not size the
+        // allocation. The result is short when the stream ends first; callers
+        // that need all of it compare lengths.
+        let amount = u64::from(amount).min(self.unread_bytes()) as u32;
         let mut bytes = vec![0u8; amount as usize];
         let mut bytes_read = 0;
 
@@ -159,6 +175,7 @@ impl<R: Read + Seek> BitsReader for SeekableReader<R> {
             }
         }
 
+        bytes.truncate(bytes_read as usize);
         bytes
     }
 

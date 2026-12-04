@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LicenseRef-darkcr0w-Personal-Use
 
 pub mod audio;
+pub mod demo_stream;
 pub mod files;
 pub mod model;
 pub mod parser;

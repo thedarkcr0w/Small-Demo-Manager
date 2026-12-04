@@ -29,28 +29,60 @@ struct Speaker {
 /// Decodes on the parser thread. Memory is bounded by active clips, not the
 /// entire demo. A new extraction uses a separate directory and never deletes
 /// previous audio, even on cancellation or decoder failure.
+///
+/// An extraction is committed by its manifest, written last. A writer dropped
+/// before that (cancelled, failed, or nothing usable in the demo) removes the
+/// files it created, so no clip exists without a manifest that lists it.
 pub struct AudioWriter {
     root: PathBuf,
     speakers: HashMap<String, Speaker>,
     clips: Vec<Clip>,
     filter: Option<String>,
     interval: Option<f32>,
+    /// Files and directories this writer created, in creation order.
+    created: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl Drop for AudioWriter {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // Newest first: files before the directories that hold them. A
+        // directory that holds anything else is not empty and stays.
+        for path in self.created.iter().rev() {
+            let _ = if path.is_dir() {
+                fs::remove_dir(path)
+            } else {
+                fs::remove_file(path)
+            };
+        }
+    }
 }
 
 impl AudioWriter {
     pub fn new(output: &Path, player_key: Option<String>) -> Result<Self> {
-        fs::create_dir_all(output)?;
         ensure!(
             !output.join("clips.json").exists(),
             "This output directory already contains an extraction. Choose a new directory; existing clips were not replaced"
         );
+        let mut created = vec![];
+        create_dirs(output, &mut created)?;
         Ok(Self {
             root: output.to_owned(),
             speakers: HashMap::new(),
             clips: vec![],
             filter: player_key,
             interval: None,
+            created,
+            committed: false,
         })
+    }
+
+    /// No voice has been decoded: there is nothing to write.
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty() && self.speakers.values().all(|s| s.samples.is_empty())
     }
 
     pub fn push(
@@ -135,7 +167,7 @@ impl AudioWriter {
             return Ok(());
         }
         let folder = self.root.join(files::short_hash(key.as_bytes()));
-        fs::create_dir_all(&folder)?;
+        create_dirs(&folder, &mut self.created)?;
         let id = format!(
             "{}_{}_{}",
             files::short_hash(self.root.to_string_lossy().as_bytes()),
@@ -152,6 +184,9 @@ impl AudioWriter {
             bits_per_sample: 16,
             sample_format: hound::SampleFormat::Int,
         };
+        // Registered before it is written: a clip that fails half-way is
+        // removed with the rest.
+        self.created.push(path.clone());
         let mut writer = hound::WavWriter::create(&path, spec)?;
         for &sample in &speaker.samples {
             writer.write_sample(sample)?;
@@ -197,11 +232,29 @@ impl AudioWriter {
                 .total_cmp(&b.demo_seconds)
                 .then(a.player.cmp(&b.player))
         });
-        let tracks = tracks::render(&self.root, &self.clips, self.filter.is_none(), cancel)?;
+        let tracks = tracks::render(
+            &self.root,
+            &self.clips,
+            self.filter.is_none(),
+            cancel,
+            &mut self.created,
+        )?;
         self.clips.extend(tracks);
         files::atomic_json(&self.root.join("clips.json"), &self.clips)?;
-        Ok(self.clips)
+        self.committed = true;
+        Ok(std::mem::take(&mut self.clips))
     }
+}
+
+/// `create_dir_all` that records each directory it had to create.
+fn create_dirs(path: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
+    let missing: Vec<_> = path
+        .ancestors()
+        .take_while(|ancestor| !ancestor.as_os_str().is_empty() && !ancestor.exists())
+        .collect();
+    fs::create_dir_all(path)?;
+    created.extend(missing.into_iter().rev().map(Path::to_owned));
+    Ok(())
 }
 
 pub fn latest_track<'a>(

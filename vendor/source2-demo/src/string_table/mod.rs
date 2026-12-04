@@ -237,6 +237,15 @@ impl StringTable {
             return Ok(modified);
         }
 
+        // Every update takes at least three bits. A count the data cannot hold
+        // would otherwise append rows of nothing until memory ran out.
+        if num_updates < 0 || num_updates as usize > buf.len().saturating_mul(8) / 3 {
+            return Err(StringTableError::CorruptEntry(
+                self.name.clone(),
+                format!("{num_updates} updates in {} bytes", buf.len()),
+            ));
+        }
+
         for _ in 0..num_updates {
             reader.refill();
 
@@ -265,7 +274,7 @@ impl StringTable {
                 key
             });
 
-            let value = reader.read_bool().then(|| {
+            let value = if reader.read_bool() {
                 let mut is_compressed = false;
                 let bit_size = if self.user_data_fixed_size {
                     self.user_data_size as u32
@@ -281,10 +290,11 @@ impl StringTable {
                 };
 
                 let value = Rc::new(if is_compressed {
-                    let mut decoder = snap::raw::Decoder::new();
-                    decoder
-                        .decompress_vec(&reader.read_bits_as_bytes(bit_size))
-                        .unwrap()
+                    crate::stream::decompress_snappy(&reader.read_bits_as_bytes(bit_size)).map_err(
+                        |error| {
+                            StringTableError::CorruptEntry(self.name.clone(), error.to_string())
+                        },
+                    )?
                 } else {
                     reader.read_bits_as_bytes(bit_size)
                 });
@@ -298,8 +308,10 @@ impl StringTable {
                     }
                 }
 
-                value
-            });
+                Some(value)
+            } else {
+                None
+            };
 
             if let Some(x) = items.get_mut(index as usize) {
                 if let Some(k) = key {

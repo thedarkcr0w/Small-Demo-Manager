@@ -1146,7 +1146,23 @@ pub fn badge(ui: &mut Ui, label: &str) -> Response {
         .layout_no_wrap(label.to_uppercase(), mono(10.0), SIGNAL_TEXT);
     let size = vec2(galley.size().x + 12.0, galley.size().y + 6.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter();
+    badge_shape(ui.painter(), rect, galley);
+    resp
+}
+
+/// [`badge`] painted without taking layout space, its left edge centred on
+/// `left_center`. Returns the rect it covers, for hover tests.
+pub fn paint_badge(ui: &Ui, left_center: Pos2, label: &str) -> Rect {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_uppercase(), mono(10.0), SIGNAL_TEXT);
+    let size = vec2(galley.size().x + 12.0, galley.size().y + 6.0);
+    let rect = Rect::from_min_size(pos2(left_center.x, left_center.y - size.y / 2.0), size);
+    badge_shape(ui.painter(), rect, galley);
+    rect
+}
+
+fn badge_shape(p: &egui::Painter, rect: Rect, galley: std::sync::Arc<egui::Galley>) {
     p.rect(
         rect,
         CornerRadius::same(radius::TINY),
@@ -1155,7 +1171,6 @@ pub fn badge(ui: &mut Ui, label: &str) -> Response {
         StrokeKind::Inside,
     );
     p.galley(rect.center() - galley.size() / 2.0, galley, SIGNAL_TEXT);
-    resp
 }
 
 /// A keycap chip; `on` chips are inked. With `closable` it shows a × after the label.

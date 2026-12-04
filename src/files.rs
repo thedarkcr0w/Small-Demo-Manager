@@ -128,69 +128,62 @@ pub fn is_demo(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("dem"))
 }
 
+/// Whether the file is a CS2 demo at all. Enough to keep, move or import it:
+/// a recording that is cut off or damaged is still the user's recording, and
+/// the parser reads what it holds.
+pub fn recognise_demo(path: &Path) -> Result<()> {
+    let file = File::open(path).with_context(|| format!("Open {}", path.display()))?;
+    crate::demo_stream::DemoStream::new(std::io::BufReader::new(file)).map(|_| ())
+}
+
+/// Whether the demo is complete: every command is framed correctly, from the
+/// first to the end marker, and whatever is compressed unpacks. Required
+/// before a demo is rewritten. A copy can only be as sound as its source, so
+/// nothing is written from a file that is cut off, damaged or unfinished,
+/// even though the parser still reads such a file.
 pub fn validate_demo(path: &Path) -> Result<()> {
     validate_demo_cancellable(path, &AtomicBool::new(false))
 }
 
 pub fn validate_demo_cancellable(path: &Path, cancel: &AtomicBool) -> Result<()> {
+    use crate::demo_stream::DemoStream;
+    use source2_demo::prelude::EDemoCommands;
     ensure!(!cancel.load(Ordering::Relaxed), "Operation cancelled");
-    let mut file = File::open(path).with_context(|| format!("Open {}", path.display()))?;
-    let size = file.metadata()?.len();
-    ensure!(size > 16, "Truncated demo header");
-    let mut header = [0; 16];
-    file.read_exact(&mut header)?;
+    let file = File::open(path).with_context(|| format!("Open {}", path.display()))?;
+    let mut stream = DemoStream::new(std::io::BufReader::with_capacity(1024 * 1024, file))?;
     ensure!(
-        &header[..8] == b"PBDEMS2\0",
-        "Not a CS2 / Source 2 demo (Source 1 demos are not supported)"
-    );
-    let offset = u32::from_le_bytes(header[8..12].try_into()?) as u64;
-    ensure!(
-        offset == 0 || (offset >= 16 && offset < size),
+        stream.declared_len().is_none_or(|end| end < stream.len()),
         "Demo is unfinished or has a corrupt file-info offset. Wait until recording/downloading finishes"
     );
-    validate_outer_frames(&mut file, size, cancel)?;
-    Ok(())
-}
-
-fn validate_outer_frames(file: &mut File, size: u64, cancel: &AtomicBool) -> Result<()> {
-    use std::io::BufReader;
-    fn varint(reader: &mut impl Read) -> Result<u32> {
-        let mut value = 0_u32;
-        for shift in (0..35).step_by(7) {
-            let mut byte = [0];
-            reader
-                .read_exact(&mut byte)
-                .context("Truncated demo command header")?;
-            ensure!(shift != 28 || byte[0] <= 15, "Invalid demo command varint");
-            value |= (byte[0] as u32 & 127) << shift;
-            if byte[0] & 128 == 0 {
-                return Ok(value);
-            }
-        }
-        bail!("Invalid demo command varint")
-    }
-    let mut reader = BufReader::new(file);
-    reader.seek(SeekFrom::Start(16))?;
-    let mut position = 16;
-    while position < size {
+    let mut ended = false;
+    loop {
         ensure!(!cancel.load(Ordering::Relaxed), "Operation cancelled");
-        let command = varint(&mut reader)?;
-        let tick = varint(&mut reader)?;
-        let length = varint(&mut reader)? as u64;
-        let payload_start = reader.stream_position()?;
-        ensure!(
-            length <= size.saturating_sub(payload_start),
-            "Truncated demo command {} at tick {tick}: needs {length} bytes, only {} remain. Finish downloading/recording this demo before parsing it",
-            command & !64,
-            size.saturating_sub(payload_start)
-        );
-        ensure!(
-            length <= 128 * 1024 * 1024,
-            "Demo command exceeds the 128 MiB safety limit"
-        );
-        reader.seek_relative(length as i64)?;
-        position = payload_start + length;
+        match stream.next() {
+            Ok(Some(command)) => {
+                ensure!(
+                    command.kind.is_some(),
+                    "The demo holds a command of an unknown type at byte {}",
+                    command.offset
+                );
+                ended |= command.kind == Some(EDemoCommands::DemStop);
+            }
+            Ok(None) => break,
+            Err(damage) => bail!(
+                "The demo is {} at byte {}: {}",
+                if damage.cut_short {
+                    "cut off"
+                } else {
+                    "damaged"
+                },
+                damage.offset,
+                damage.fault
+            ),
+        }
     }
+    ensure!(
+        ended,
+        "The recording has no end marker: it was never finished, or the end of the file is missing"
+    );
     Ok(())
 }
 
@@ -211,7 +204,7 @@ pub fn transfer(
         "Destination already exists: {}",
         destination.display()
     );
-    validate_demo(source)?;
+    recognise_demo(source)?;
     let before = stamp(source)?;
     if move_source && let Some(dir) = backup_dir {
         fs::create_dir_all(dir)?;
@@ -315,7 +308,7 @@ pub fn import(paths: &[PathBuf], destination: &Path) -> Result<Vec<PathBuf>> {
     let mut imported = Vec::new();
     for source in paths {
         if is_demo(source) {
-            validate_demo(source)?;
+            recognise_demo(source)?;
             if source
                 .parent()
                 .is_some_and(|p| path_key(p) == path_key(destination))
@@ -362,7 +355,7 @@ pub fn import(paths: &[PathBuf], destination: &Path) -> Result<Vec<PathBuf>> {
                     "ZIP member size differs from its declared size"
                 );
                 temp.as_file().sync_all()?;
-                validate_demo(temp.path())?;
+                recognise_demo(temp.path())?;
                 temp.persist_noclobber(&target).map_err(|e| e.error)?;
                 imported.push(target);
             }
@@ -458,6 +451,35 @@ mod tests {
         let file = dir.path().join("bad.dem");
         fs::write(&file, b"PBDEMS2\0\0\0\0\0\0\0\0\0").expect("write");
         assert!(validate_demo(&file).is_err());
+        assert!(recognise_demo(&file).is_err());
+        fs::write(&file, b"").expect("write");
+        assert!(recognise_demo(&file).is_err());
+        fs::write(&file, b"HL2DEMO\0 and some more bytes").expect("write");
+        assert!(recognise_demo(&file).is_err());
+    }
+
+    #[test]
+    fn a_cut_off_demo_can_be_kept_but_not_passed_as_complete() {
+        let dir = tempfile::tempdir().expect("dir");
+        let source = dir.path().join("cut.dem");
+        // DemPacket at tick 2 announcing 100 bytes, of which 3 arrived.
+        fs::write(&source, b"PBDEMS2\0\0\0\0\0\0\0\0\0\x07\x02\x64abc").expect("write");
+        assert!(
+            validate_demo(&source)
+                .expect_err("incomplete")
+                .to_string()
+                .contains("The demo is cut off at byte 16")
+        );
+        recognise_demo(&source).expect("still a demo");
+        let before = hash_file(&source).expect("hash");
+        let library = dir.path().join("library");
+        fs::create_dir(&library).expect("dir");
+        let imported = import(std::slice::from_ref(&source), &library).expect("import");
+        assert_eq!(imported, [library.join("cut.dem")]);
+        assert_eq!(hash_file(&imported[0]).expect("hash"), before);
+        let renamed = rename(&imported[0], "still-cut").expect("rename");
+        assert_eq!(hash_file(&renamed).expect("hash"), before);
+        assert!(source.exists());
     }
 
     #[test]

@@ -47,6 +47,11 @@ where
         for _ in 0..updated_entries {
             let delta = reader.read_ubit_var();
             index = index.wrapping_add((delta + 1) as usize);
+            if index >= self.parser.context.entities.entities_vec.len() {
+                return Err(ParserError::CorruptData(format!(
+                    "entity index {index} is out of range"
+                )));
+            }
 
             let cmd = reader.read_bits(2);
 
@@ -65,6 +70,14 @@ where
                     self.parser.context.entities.entities_vec[index].index = u32::MAX;
                 }
             }
+        }
+
+        // As in the parser: entity data that was not consumed to its last
+        // byte desynchronised on the way, and nothing may be rewritten from it.
+        if !reader.bits_left().is_some_and(|left| left < 8) {
+            return Err(ParserError::CorruptData(
+                "entity data desynchronised".into(),
+            ));
         }
 
         if self.entity_rewrite.replacements.is_empty() {

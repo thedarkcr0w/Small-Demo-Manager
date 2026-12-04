@@ -122,8 +122,12 @@ where
                     self.update_string_table(msg)?
                 } else if self.anyone_interested(Interests::ENTITY_STATE) {
                     let msg = CSvcMsgUpdateStringTable::decode(msg)?;
-                    if self.context.string_tables.tables[msg.table_id() as usize].name
-                        == "instancebaseline"
+                    if self
+                        .context
+                        .string_tables
+                        .tables
+                        .get(msg.table_id() as usize)
+                        .is_some_and(|table| table.name == "instancebaseline")
                     {
                         self.update_string_table(msg)?
                     }

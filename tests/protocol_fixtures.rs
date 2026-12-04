@@ -1,4 +1,4 @@
-use small_demo_manager::{files, parser};
+use small_demo_manager::{files, model::PartialKind, parser};
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
@@ -24,6 +24,16 @@ fn public_protocol_versions_parse_without_modifying_the_files() {
         .unwrap_or_else(|e| panic!("{name}: {e:#}"));
         assert!(!parsed.game.map.is_empty(), "{name}: no recorded map");
         assert!(parsed.game.ticks > 0, "{name}: no demo ticks");
+        // The integrity checks that let a damaged demo be read in part must
+        // not mistake any protocol version for damage. (A fixture that is
+        // merely an unfinished recording may still say so.)
+        assert!(
+            parsed.game.partial.as_ref().is_none_or(|partial| {
+                partial.kind == PartialKind::Truncated && partial.skipped_sections == 0
+            }),
+            "{name}: a sound fixture was read as damaged: {:?}",
+            parsed.game.partial
+        );
         assert_eq!(
             files::hash_file(&path).expect("fixture hash"),
             before,

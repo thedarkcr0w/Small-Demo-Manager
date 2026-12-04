@@ -94,8 +94,7 @@ where
         };
 
         let buf = if msg.data_compressed() {
-            let mut decoder = snap::raw::Decoder::new();
-            decoder.decompress_vec(msg.string_data())?
+            crate::stream::decompress_snappy(msg.string_data())?
         } else {
             msg.string_data().into()
         };

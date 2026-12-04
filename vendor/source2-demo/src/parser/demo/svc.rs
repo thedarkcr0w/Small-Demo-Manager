@@ -55,8 +55,9 @@ where
             let start = start + game_prefix.len();
             if let Some(end) = game_dir[start..].find('/') {
                 let build_str = &game_dir[start..start + end];
-                let build = build_str.parse::<u32>().unwrap();
-                self.context.game_build = build;
+                if let Ok(build) = build_str.parse::<u32>() {
+                    self.context.game_build = build;
+                }
             }
         }
         Ok(())
@@ -80,8 +81,7 @@ where
         let table_index = table.index as usize;
 
         let buf = if string_table.data_compressed() {
-            let mut decoder = snap::raw::Decoder::new();
-            decoder.decompress_vec(string_table.string_data())?
+            crate::stream::decompress_snappy(string_table.string_data())?
         } else {
             string_table.string_data().into()
         };
@@ -115,14 +115,33 @@ where
         &mut self,
         string_table: CSvcMsgUpdateStringTable,
     ) -> Result<(), ParserError> {
+        let table_id = string_table.table_id();
+        if usize::try_from(table_id)
+            .map_or(true, |id| id >= self.context.string_tables.tables.len())
+        {
+            return Err(crate::error::StringTableError::TableNotFoundById(table_id).into());
+        }
         let modified = {
-            let table = &mut self.context.string_tables.tables[string_table.table_id() as usize];
+            let table = &mut self.context.string_tables.tables[table_id as usize];
+            // Baselines are sent once and no later snapshot repeats them, so
+            // an update that fails half-way must not leave half of itself.
+            let saved = (table.name == "instancebaseline").then(|| {
+                (
+                    table.items.clone(),
+                    self.context.baselines.baselines.clone(),
+                )
+            });
 
-            table.parse(
+            let parsed = table.parse(
                 &mut self.context.baselines,
                 string_table.string_data(),
                 string_table.num_changed_entries(),
-            )?
+            );
+            if let (Err(_), Some((items, baselines))) = (&parsed, saved) {
+                table.items = items;
+                self.context.baselines.baselines = baselines;
+            }
+            parsed?
         };
 
         try_observers!(
@@ -148,6 +167,11 @@ where
 
         for _ in 0..packet_entities.updated_entries() {
             index = index.wrapping_add((reader.read_ubit_var() + 1) as usize);
+            if index >= self.context.entities.entities_vec.len() {
+                return Err(ParserError::CorruptData(format!(
+                    "entity index {index} is out of range"
+                )));
+            }
 
             let cmd = reader.read_bits(2);
 
@@ -162,7 +186,19 @@ where
             }
         }
 
-        Ok(())
+        // The recorder writes exactly the bits of these entities, padded to a
+        // byte. Reading past the end, or stopping a byte or more short, means
+        // the bitstream desynchronised somewhere inside: the entity state just
+        // applied cannot be trusted, even though every read "succeeded".
+        match reader.bits_left() {
+            Some(left) if left < 8 => Ok(()),
+            Some(left) => Err(ParserError::CorruptData(format!(
+                "entity data desynchronised: {left} bits were left unread"
+            ))),
+            None => Err(ParserError::CorruptData(
+                "entity data desynchronised: it was read past its end".into(),
+            )),
+        }
     }
 
     fn entity_created(
@@ -174,7 +210,10 @@ where
         let serial = reader.read_bits_unchecked(17);
         let _ = reader.read_var_u32();
 
-        let class = self.context.classes.get_by_id_rc(class_id as usize).clone();
+        let Some(class) = self.context.classes.classes_vec.get(class_id as usize) else {
+            return Err(crate::error::ClassError::ClassNotFoundById(class_id).into());
+        };
+        let class = class.clone();
 
         let entity_baseline = self
             .context
@@ -227,6 +266,11 @@ where
         index: usize,
     ) -> Result<(), ParserError> {
         let entity = &mut self.context.entities.entities_vec[index];
+        if entity.index == u32::MAX {
+            return Err(ParserError::CorruptData(format!(
+                "update for entity {index}, which does not exist"
+            )));
+        }
 
         self.field_reader
             .read_fields(reader, &entity.class.serializer, &mut entity.state);

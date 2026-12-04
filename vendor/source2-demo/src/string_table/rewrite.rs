@@ -220,9 +220,7 @@ impl PackedStringTableState {
 
                 let bytes = reader.read_bits_as_bytes(bit_size);
                 if value_compressed {
-                    snap::raw::Decoder::new()
-                        .decompress_vec(&bytes)
-                        .unwrap_or(bytes)
+                    crate::stream::decompress_snappy(&bytes).unwrap_or(bytes)
                 } else {
                     bytes
                 }
@@ -249,7 +247,7 @@ where
     F: FnMut(&mut StringTableEntryUpdate) -> Result<(), ParserError>,
 {
     let data = if msg.data_compressed() {
-        snap::raw::Decoder::new().decompress_vec(msg.string_data())?
+        crate::stream::decompress_snappy(msg.string_data())?
     } else {
         msg.string_data().to_vec()
     };

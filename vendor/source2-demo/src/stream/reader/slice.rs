@@ -24,6 +24,15 @@ impl<'a> SliceReader<'a> {
         }
     }
 
+    /// Unread bits, or `None` once a read ran past the end of the data. Reads
+    /// past the end yield zero bits rather than failing, so a decoder that
+    /// must stay inside its buffer checks this afterwards.
+    #[inline]
+    pub(crate) fn bits_left(&self) -> Option<usize> {
+        let left = self.bit_reader.bits_remaining()?;
+        (left <= self.source_buffer.len().saturating_sub(self.source_offset) * 8).then_some(left)
+    }
+
     #[inline]
     pub(crate) fn skip_bits(&mut self, mut amount: u32) {
         while amount > 0 {
@@ -95,6 +104,11 @@ impl<'a> BitsReader for SliceReader<'a> {
 
     #[inline]
     fn read_bytes(&mut self, amount: u32) -> Vec<u8> {
+        // A length read from a damaged stream must not size the allocation:
+        // past the end there is nothing to return.
+        if amount as usize > self.bit_reader.bytes_remaining() {
+            return Vec::new();
+        }
         let mut bytes = vec![0; amount as usize];
         self.bit_reader.read_bytes(&mut bytes);
         bytes
@@ -289,6 +303,9 @@ impl<'a> BitsReader for SliceReader<'a> {
     #[inline]
     fn read_bits_as_bytes(&mut self, n: u32) -> Vec<u8> {
         let bits = n % 8;
+        if (n >> 3) as usize > self.bit_reader.bytes_remaining() {
+            return Vec::new();
+        }
         let mut tmp = vec![0; (n >> 3) as usize];
         self.bit_reader.read_bytes(&mut tmp);
         if bits > 0 {

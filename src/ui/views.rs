@@ -9,6 +9,120 @@ fn team_color(index: usize) -> Color32 {
 const TITLE_BAR: f32 = 54.0;
 
 /// What the "Muted" badge means, for its tooltip and the player menu.
+const PARTIAL_TAG: &str = "Partial";
+/// Start of the warning the parser adds to every partial read.
+const PARTIAL_WARNING: &str = "Only part of this demo could be read.";
+
+/// Parser warnings listed under the match. The partial notice already says
+/// what the parser's "Only part of this demo…" warning says.
+pub(super) fn shown_warnings(game: &MatchData) -> impl Iterator<Item = &String> {
+    game.warnings
+        .iter()
+        .filter(|w| game.partial.is_none() || !w.starts_with(PARTIAL_WARNING))
+}
+
+/// Headline for a demo that could only be read in part.
+fn partial_title(partial: &PartialRead) -> &'static str {
+    match partial.kind {
+        _ if partial.reached_end => "Damaged parts of this demo were skipped",
+        PartialKind::Truncated => "The end of this demo is missing",
+        PartialKind::Corrupted => "This demo is damaged",
+        PartialKind::DecoderPanic => "Part of this demo could not be decoded",
+    }
+}
+
+/// Plain account of what the shown match data covers. Also the tooltip on the
+/// library's "Partial" tag.
+fn partial_summary(partial: &PartialRead, tick_interval: Option<f32>) -> String {
+    let seconds = |ticks: u32| tick_interval.map(|i| f64::from(ticks) * f64::from(i));
+    let parts = |n: u32| {
+        if n == 1 {
+            "1 damaged part".to_owned()
+        } else {
+            format!("{n} damaged parts")
+        }
+    };
+    if partial.reached_end {
+        let span = match seconds(partial.skipped_ticks) {
+            // Same cut-offs as the parser's own wording in `reason`.
+            Some(s) if s >= 120.0 => format!(", about {:.0} minutes,", s / 60.0),
+            Some(s) if s >= 1.5 => format!(", about {s:.0} seconds,"),
+            Some(_) => ", under 2 seconds,".to_owned(),
+            None => String::new(),
+        };
+        format!(
+            "{}{span} could not be read and {} skipped. The rest was read to the end, so final scores and stats are shown; rounds and voice inside the skipped {} may be missing.",
+            parts(partial.skipped_sections),
+            if partial.skipped_sections == 1 {
+                "was"
+            } else {
+                "were"
+            },
+            if partial.skipped_sections == 1 {
+                "part"
+            } else {
+                "parts"
+            },
+        )
+    } else {
+        let mut text = match seconds(partial.last_tick) {
+            Some(s) => format!(
+                "Match data covers the recording up to {}. Scores and stats are as they stood then; anything later is missing.",
+                duration(Some(s))
+            ),
+            None => "Scores and stats are as they stood where reading stopped; anything later is missing.".to_owned(),
+        };
+        if partial.skipped_sections > 0 {
+            text += &format!(
+                " Before that, {} {} skipped.",
+                parts(partial.skipped_sections),
+                if partial.skipped_sections == 1 {
+                    "was"
+                } else {
+                    "were"
+                }
+            );
+        }
+        text
+    }
+}
+
+/// Card above the match view of a demo that could only be read in part.
+fn partial_notice(ui: &mut Ui, game: &MatchData, partial: &PartialRead) {
+    group(ui, |ui| {
+        ui.horizontal(|ui| {
+            badge(ui, PARTIAL_TAG);
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(partial_title(partial))
+                    .font(bold(15.0))
+                    .color(INK),
+            );
+        });
+        ui.add_space(6.0);
+        ui.add(
+            Label::new(
+                RichText::new(partial_summary(partial, game.tick_interval))
+                    .font(body(14.0))
+                    .color(INK),
+            )
+            .wrap(),
+        );
+        // An unfinished recording is all there, just never closed: a full bar
+        // would only confuse.
+        if partial.file_fraction < 0.995 {
+            ui.add_space(space::S);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("File read").font(medium(12.5)).color(LABEL));
+                ui.add_space(4.0);
+                progress_bar(ui, partial.file_fraction, 160.0);
+            });
+        }
+        ui.add_space(4.0);
+        hint(ui, &partial.reason);
+    });
+}
+
 const MUTED_HINT: &str = "Community muted: you won't hear this player when you watch the demo in CS2. The voice extractor still gets their voice.";
 
 /// A player's name in `font`, cut short to leave room for a "Muted" badge when the
@@ -717,8 +831,25 @@ fn demo_row(ui: &mut Ui, demo: &Demo, selected: bool, height: f32) -> Option<Lib
     } else {
         rect.right() - x - 14.0
     };
-    let filename = one_line(ui, demo.filename(), mono(12.5), INK, text_w);
+    let partial = game.and_then(|g| g.partial.as_ref());
+    let tag_w = if partial.is_some() {
+        badge_width(ui, PARTIAL_TAG) + 8.0
+    } else {
+        0.0
+    };
+    let filename = one_line(ui, demo.filename(), mono(12.5), INK, text_w - tag_w);
+    let name_w = filename.size().x;
+    let name_h = filename.size().y;
     painter.galley(pos2(x, rect.top() + 12.0), filename, INK);
+    if let Some(partial) = partial {
+        let tag = paint_badge(
+            ui,
+            pos2(x + name_w + 8.0, rect.top() + 12.0 + name_h / 2.0),
+            PARTIAL_TAG,
+        );
+        ui.interact(tag, response.id.with("partial"), Sense::hover())
+            .on_hover_text(partial_summary(partial, game.and_then(|g| g.tick_interval)));
+    }
     let description = game
         .map(|g| format!("{} · {}", map_name(&g.map), g.server))
         .unwrap_or_else(|| {
@@ -859,7 +990,7 @@ fn demo_card(ui: &mut Ui, demo: &Demo, selected: bool, card: Vec2) -> Option<Lib
     painter.galley(pos2(inner.left(), inner.top() + 26.0), file, MUTED);
     match game {
         Some(game) => {
-            painter.text(
+            let score = painter.text(
                 pos2(inner.left(), inner.top() + 58.0),
                 Align2::LEFT_CENTER,
                 format!(
@@ -870,6 +1001,15 @@ fn demo_card(ui: &mut Ui, demo: &Demo, selected: bool, card: Vec2) -> Option<Lib
                 display(18.0),
                 INK,
             );
+            if let Some(partial) = &game.partial {
+                let tag = paint_badge(
+                    ui,
+                    pos2(score.right() + 10.0, score.center().y),
+                    PARTIAL_TAG,
+                );
+                ui.interact(tag, response.id.with("partial"), Sense::hover())
+                    .on_hover_text(partial_summary(partial, game.tick_interval));
+            }
         }
         None => {
             painter.text(
@@ -1039,10 +1179,13 @@ impl App {
                     });
                 }
                 if let Some(game) = &demo.parsed {
+                    if let Some(partial) = &game.partial {
+                        partial_notice(ui, game, partial);
+                    }
                     self.match_view(ui, &demo, game);
                     self.command_bar(ui, game);
                     self.timeline(ui, game);
-                    for warning in &game.warnings {
+                    for warning in shown_warnings(game) {
                         hint(ui, warning);
                     }
                 } else if demo.parse_error.is_none() {

@@ -1,14 +1,27 @@
-use crate::{audio::AudioWriter, files, model::*};
-use anyhow::{Context as _, Result, ensure};
+mod reading;
+
+use crate::{
+    audio::AudioWriter,
+    demo_stream::{Command, DemoStream},
+    files,
+    model::*,
+};
+use anyhow::{Result, bail, ensure};
+use reading::{Cause, Reading};
 use source2_demo::{
     prelude::*,
     proto::{CDemoFileHeader, CSvcMsgServerInfo, CSvcMsgVoiceData},
+    reader::SliceReader,
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
+    fmt,
     fs::File,
     io::BufReader,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,107 +36,406 @@ pub struct Parsed {
     pub clips: Vec<Clip>,
 }
 
+/// The decoder is fed by [`DemoStream`], which owns all file access.
+type Decoder = Parser<'static, SliceReader<'static>>;
+type Stream = DemoStream<BufReader<File>>;
+
+/// An observer error that ends the parse. Every other error a command raises
+/// is treated as damage to that command, and reading goes on after it.
+#[derive(Debug)]
+struct Fatal(String);
+
+impl fmt::Display for Fatal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Fatal {}
+
+fn fatal(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Fatal(message.into()))
+}
+
+const CANCELLED: &str = "Operation cancelled";
+
+/// Reads everything a demo still holds. A file that is cut off, has junk
+/// after its end, or is damaged in the middle yields the match data that
+/// could be decoded, with [`MatchData::partial`] saying what is missing.
+///
+/// `Err` is for demos with nothing to show: not a CS2 demo, cancelled, or
+/// damaged before any player was recorded.
 pub fn parse(
     path: &Path,
     cancel: Arc<AtomicBool>,
     progress: Progress,
     audio: Option<AudioWriter>,
 ) -> Result<Parsed> {
-    // Header/envelope validation and sign-on data do not have a tick percentage.
-    // Show indeterminate progress instead of a misleading 0%, and allow Cancel
-    // before the entity decoder has reached its first normal tick.
+    // Sign-on data has no tick percentage. Show indeterminate progress instead
+    // of a misleading 0%, and allow Cancel before the first normal tick.
     progress(-1.0);
-    files::validate_demo_cancellable(path, &cancel)?;
-    let before = files::stamp(path)?;
-    // A bad upstream decoder must not unwind through the native event loop.
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Parsed> {
-        let input = BufReader::with_capacity(1024 * 1024, File::open(path)?);
-        let mut parser = Parser::from_reader(input).context("Read CS2 demo header")?;
-        let info = parser.replay_info().clone();
-        let warnings = if info.playback_ticks.is_none() {
-            vec![
-                "No final metadata block recorded; results cover the available demo stream only"
-                    .to_owned(),
-            ]
-        } else {
-            vec![]
-        };
-        let observer = parser.add_observer(MatchObserver {
-            cancel,
-            progress: progress.clone(),
-            audio,
-            total_ticks: info.playback_ticks().max(0) as u32,
-            game: MatchData {
-                parser_version: PARSER_VERSION.to_owned(),
-                warnings,
-                duration: info
-                    .playback_time
-                    .filter(|t| t.is_finite() && *t > 0.0)
-                    .map(f64::from),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        parser.run_to_end().context("Decode CS2 demo stream")?;
-        let mut observer = observer.borrow_mut();
-        observer.snapshot(parser.context());
-        if parser.context().game_build() != 0 {
-            observer.game.game_build = parser.context().game_build();
-        }
-        observer.game.ticks = observer.max_tick;
-        if let Some(interval) = observer.game.tick_interval {
-            observer.game.duration = Some(observer.max_tick as f64 * interval as f64);
-        }
-        let mut players: Vec<_> = observer.players.values().cloned().collect();
-        players.sort_by(|a, b| {
-            a.team
-                .cmp(&b.team)
-                .then(b.score.cmp(&a.score))
-                .then(b.kills.cmp(&a.kills))
-                .then(a.name.cmp(&b.name))
-        });
-        observer.game.players = players;
-        if observer.game.players.is_empty() {
-            observer
-                .game
-                .warnings
-                .push("No player-controller data was recorded in this demo".into());
-        }
-        if observer.game.tick_interval.is_none() {
-            observer.game.warnings.push(
-                "Tick interval is missing; voice timestamps cannot be calculated reliably".into(),
-            );
-        }
-        if observer.game.rounds.is_empty() {
-            observer.game.warnings.push(
-                "No completed competitive rounds recorded; ADR and round timeline are unavailable"
-                    .into(),
-            );
-        }
-        ensure!(
-            files::stamp(path)? == before,
-            "Demo changed during parsing; result was not cached"
-        );
-        ensure!(
-            !observer.cancel.load(Ordering::Relaxed),
-            "Operation cancelled"
-        );
-        let game = observer.game.clone();
-        let clips = if let Some(audio) = observer.audio.take() {
-            progress(-1.0);
-            audio.finish_cancellable(&game.players, &observer.cancel)?
-        } else {
-            vec![]
-        };
-        progress(1.0);
-        Ok(Parsed { game, clips })
-    }));
-    match result {
+    ensure!(!cancel.load(Ordering::Relaxed), CANCELLED);
+    // Each command is decoded under its own catch_unwind; this one is for the
+    // code around them. Nothing may unwind into the native event loop.
+    match catch_unwind(AssertUnwindSafe(|| finish(path, cancel, progress, audio))) {
         Ok(result) => result,
-        Err(_) => anyhow::bail!(
-            "The demo decoder rejected a malformed or unsupported stream. Original demo was not changed; include this demo's build number when reporting compatibility issues"
+        Err(_) => bail!(
+            "The demo decoder stopped unexpectedly. Original demo was not changed; include this demo's build number when reporting compatibility issues"
         ),
     }
+}
+
+fn finish(
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+    progress: Progress,
+    audio: Option<AudioWriter>,
+) -> Result<Parsed> {
+    let before = files::stamp(path)?;
+    let Decoded {
+        mut game,
+        audio,
+        voice,
+    } = decode(path, cancel.clone(), progress.clone(), audio)?;
+    // A partial result is worth showing once it names somebody. Before that
+    // there is no match to speak of, and the reason it failed says more.
+    if let Some(partial) = &game.partial {
+        ensure!(
+            !game.players.is_empty(),
+            "Nothing usable could be read from this demo. {}",
+            partial.reason
+        );
+    }
+    ensure!(
+        files::stamp(path)? == before,
+        "Demo changed during parsing; result was not cached"
+    );
+    ensure!(!cancel.load(Ordering::Relaxed), CANCELLED);
+    let clips = if let Some(audio) = audio {
+        progress(-1.0);
+        if let Some((skipped, error)) = voice {
+            // Voice that cannot be decoded at all is a failed extraction, as
+            // it always was; a few bad packets in a damaged demo are not.
+            ensure!(!audio.is_empty(), "{error}");
+            game.warnings.push(format!(
+                "{skipped} voice packets could not be decoded and were left out. First problem: {error}"
+            ));
+        }
+        // Clips decoded before any damage are kept, and the combined tracks
+        // are mixed from them. A failure here removes what was written.
+        audio.finish_cancellable(&game.players, &cancel)?
+    } else {
+        vec![]
+    };
+    progress(1.0);
+    Ok(Parsed { game, clips })
+}
+
+struct Decoded {
+    game: MatchData,
+    audio: Option<AudioWriter>,
+    /// Voice messages left out, and the first reason.
+    voice: Option<(u32, String)>,
+}
+
+/// One pass over the file. Fails only where there is no demo to read or the
+/// user cancelled; damage ends up in [`MatchData::partial`].
+fn decode(
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+    progress: Progress,
+    audio: Option<AudioWriter>,
+) -> Result<Decoded> {
+    let mut stream = DemoStream::open(path)?;
+    let info = stream.file_info().unwrap_or_default();
+    let warnings = if info.playback_ticks.is_none() {
+        vec![
+            "No final metadata block recorded; results cover the available demo stream only"
+                .to_owned(),
+        ]
+    } else {
+        vec![]
+    };
+    let recorded_ticks = info.playback_ticks.and_then(|t| u32::try_from(t).ok());
+    let mut decoder = Parser::push_driven(info.clone());
+    let observer = decoder.add_observer(MatchObserver {
+        cancel: cancel.clone(),
+        progress: progress.clone(),
+        audio,
+        total_ticks: info.playback_ticks().max(0) as u32,
+        game: MatchData {
+            parser_version: PARSER_VERSION.to_owned(),
+            warnings,
+            duration: info
+                .playback_time
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .map(f64::from),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut reading = Reading::new(stream.len(), stream.declared_len());
+    drive(&mut stream, &mut decoder, &observer, &mut reading, &cancel)?;
+    // The last tick is closed and looked at only if every command of it was
+    // applied: a half-applied one must not become anyone's final score.
+    if reading.state_trusted {
+        close_tick(&mut decoder, &observer, &mut reading)?;
+    }
+
+    let mut observer = observer.borrow_mut();
+    let observer = &mut *observer;
+    if decoder.context().game_build() != 0 {
+        observer.game.game_build = decoder.context().game_build();
+    }
+    observer.game.ticks = observer.max_tick;
+    if let Some(interval) = observer.game.tick_interval {
+        observer.game.duration = Some(observer.max_tick as f64 * interval as f64);
+    }
+    let mut players: Vec<_> = observer.players.values().cloned().collect();
+    players.sort_by(|a, b| {
+        a.team
+            .cmp(&b.team)
+            .then(b.score.cmp(&a.score))
+            .then(b.kills.cmp(&a.kills))
+            .then(a.name.cmp(&b.name))
+    });
+    observer.game.players = players;
+
+    let partial = reading.partial(
+        observer.max_tick,
+        recorded_ticks,
+        observer.game.tick_interval,
+    );
+    if let Some(partial) = &partial {
+        observer.game.warnings.insert(
+            0,
+            format!("Only part of this demo could be read. {}", partial.reason),
+        );
+    }
+    observer.game.partial = partial;
+    if reading.trailing_bytes > 0 {
+        observer.game.warnings.push(format!(
+            "Ignored {} bytes after the end of the recording that are not demo data",
+            reading.trailing_bytes
+        ));
+    }
+    if reading.unknown_commands > 0 {
+        observer.game.warnings.push(format!(
+            "Skipped {} demo commands of a type this version does not know",
+            reading.unknown_commands
+        ));
+    }
+    if observer.game.players.is_empty() {
+        observer
+            .game
+            .warnings
+            .push("No player-controller data was recorded in this demo".into());
+    }
+    if observer.game.tick_interval.is_none() {
+        observer.game.warnings.push(
+            "Tick interval is missing; voice timestamps cannot be calculated reliably".into(),
+        );
+    }
+    if observer.game.rounds.is_empty() {
+        observer.game.warnings.push(
+            "No completed competitive rounds recorded; ADR and round timeline are unavailable"
+                .into(),
+        );
+    }
+    Ok(Decoded {
+        game: observer.game.clone(),
+        audio: observer.audio.take(),
+        voice: observer
+            .voice_error
+            .take()
+            .map(|error| (observer.voice_skipped, error)),
+    })
+}
+
+enum Failure {
+    Fatal(anyhow::Error),
+    Decode(String),
+    Panic(String),
+}
+
+/// Runs one decoder call. The vendored decoder indexes and unwraps on the
+/// assumption of a well-formed stream, so on damaged input a panic is an
+/// ordinary outcome: it is contained here and reported like a decode error.
+fn guarded(call: impl FnOnce() -> Result<(), ParserError>) -> Result<(), Failure> {
+    match catch_unwind(AssertUnwindSafe(call)) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(ParserError::ObserverError(error))) if error.is::<Fatal>() => {
+            Err(Failure::Fatal(error))
+        }
+        Ok(Err(error)) => Err(Failure::Decode(error.to_string())),
+        Err(payload) => Err(Failure::Panic(
+            payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("no message")
+                .to_owned(),
+        )),
+    }
+}
+
+/// Ends the current tick and takes the observer's snapshot of it. Only for
+/// state that every command so far was applied to in full.
+fn close_tick(
+    decoder: &mut Decoder,
+    observer: &Rc<RefCell<MatchObserver>>,
+    reading: &mut Reading,
+) -> Result<()> {
+    let closed = guarded(|| decoder.end_tick()).and_then(|()| {
+        // The snapshot walks the decoded entity state, so it is contained
+        // like the decoding itself.
+        guarded(|| {
+            observer.borrow_mut().snapshot(decoder.context());
+            Ok(())
+        })
+    });
+    match closed {
+        Ok(()) => {}
+        Err(Failure::Fatal(error)) => return Err(error),
+        Err(Failure::Decode(message)) => {
+            reading.state_trusted = false;
+            reading.problem(reading.good_end(), Cause::Decode(message));
+        }
+        Err(Failure::Panic(message)) => {
+            reading.state_trusted = false;
+            reading.problem(reading.good_end(), Cause::Panic(message));
+        }
+    }
+    Ok(())
+}
+
+/// Feeds the decoder every command the file still holds.
+///
+/// At damage, decoding resumes from the next full snapshot: the entity and
+/// string-table state the damage could have touched is thrown away and
+/// rebuilt from it. What lies between is lost and counted, never guessed.
+/// With no snapshot left, reading ends there and the result stays what was
+/// decoded up to that point.
+fn drive(
+    stream: &mut Stream,
+    decoder: &mut Decoder,
+    observer: &Rc<RefCell<MatchObserver>>,
+    reading: &mut Reading,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    loop {
+        ensure!(!cancel.load(Ordering::Relaxed), CANCELLED);
+        // After a failed command the search restarts right after it; after
+        // damage to the framing, after the last command known to be good.
+        let (offset, cause, search_from) = match stream.next() {
+            Ok(None) => return Ok(()),
+            // Behind the end marker only the framing is checked: the closing
+            // metadata was read up front and nothing there is match data.
+            Ok(Some(_)) if reading.marker_seen => continue,
+            Ok(Some(command)) => {
+                let Some(kind) = command.kind else {
+                    reading.unknown_commands += 1;
+                    continue;
+                };
+                observer.borrow_mut().read_fraction = reading.file_fraction(command.end);
+                match guarded(|| decoder.push_command(kind, command.tick, &command.payload)) {
+                    Ok(()) => {
+                        reading.accepted(command.end, command.tick);
+                        reading.marker_seen = kind == EDemoCommands::DemStop;
+                        continue;
+                    }
+                    Err(Failure::Fatal(error)) => return Err(error),
+                    Err(Failure::Decode(message)) => {
+                        reading.state_trusted = false;
+                        (command.offset, Cause::Decode(message), command.offset + 1)
+                    }
+                    Err(Failure::Panic(message)) => {
+                        reading.state_trusted = false;
+                        (command.offset, Cause::Panic(message), command.offset + 1)
+                    }
+                }
+            }
+            Err(damage) if reading.marker_seen => {
+                // Junk after the end of the recording, unless the recording
+                // goes on after it: then that was no end, and this is damage
+                // like any other.
+                let offset = damage.offset;
+                match resume(stream, decoder, observer, reading, offset, cancel)? {
+                    Some(packet) => {
+                        reading.marker_seen = false;
+                        reading.problem(offset, Cause::Framing(damage));
+                        reading.resumed(packet.offset, packet.tick);
+                        reading.accepted(packet.end, packet.tick);
+                        reading.state_trusted = true;
+                        continue;
+                    }
+                    None => {
+                        reading.trailing_bytes = stream.len() - offset;
+                        return Ok(());
+                    }
+                }
+            }
+            Err(damage) => (damage.offset, Cause::Framing(damage), reading.good_end()),
+        };
+        reading.problem(offset, cause);
+        // Classes and serializers arrive once, during sign-on. Without them
+        // nothing later can be decoded.
+        let resumed = if decoder.sign_on_complete() {
+            resume(stream, decoder, observer, reading, search_from, cancel)?
+        } else {
+            None
+        };
+        match resumed {
+            Some(packet) => {
+                reading.resumed(packet.offset, packet.tick);
+                reading.accepted(packet.end, packet.tick);
+                reading.state_trusted = true;
+            }
+            None => {
+                reading.abandon();
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Restarts decoding from the first full snapshot at or after `from` that
+/// the decoder accepts, and returns it.
+fn resume(
+    stream: &mut Stream,
+    decoder: &mut Decoder,
+    observer: &Rc<RefCell<MatchObserver>>,
+    reading: &mut Reading,
+    mut from: u64,
+    cancel: &AtomicBool,
+) -> Result<Option<Command>> {
+    let mut starts_before = observer.borrow().round_starts;
+    while let Some(packet) = stream.find_full_packet(from, reading.good_tick(), cancel)? {
+        // Everything up to the damage was applied in full, so the tick it
+        // interrupted is still worth a last look before its state is dropped.
+        if reading.state_trusted {
+            close_tick(decoder, observer, reading)?;
+            starts_before = observer.borrow().round_starts;
+        }
+        reading.state_trusted = false;
+        decoder.resync();
+        observer.borrow_mut().lose_continuity();
+        let pushed = guarded(|| {
+            decoder.push_command(EDemoCommands::DemFullPacket, packet.tick, &packet.payload)
+        });
+        match pushed {
+            Ok(()) => {
+                observer
+                    .borrow_mut()
+                    .regain_continuity(decoder.context(), starts_before);
+                return Ok(Some(packet));
+            }
+            Err(Failure::Fatal(error)) => return Err(error),
+            // This snapshot is damaged as well; the next one may not be.
+            Err(_) => from = packet.offset + 1,
+        }
+    }
+    Ok(None)
 }
 
 struct MatchObserver {
@@ -135,13 +447,21 @@ struct MatchObserver {
     max_tick: u32,
     current_round_start: u32,
     current_round: Option<u32>,
+    /// The game's own count of round starts, as of the last snapshot.
+    round_starts: Option<u32>,
     previous_scores: Option<[u32; 2]>,
     warmup: bool,
     live: bool,
     cancel: Arc<AtomicBool>,
     progress: Progress,
     last_progress: Instant,
+    /// Share of the file read so far: progress for demos whose closing
+    /// metadata, and with it the tick count, is missing.
+    read_fraction: f32,
     audio: Option<AudioWriter>,
+    /// Voice messages that could not be decoded, and the first reason.
+    voice_skipped: u32,
+    voice_error: Option<String>,
 }
 
 impl Default for MatchObserver {
@@ -155,13 +475,17 @@ impl Default for MatchObserver {
             max_tick: 0,
             current_round_start: 0,
             current_round: None,
+            round_starts: None,
             previous_scores: None,
             warmup: false,
             live: false,
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(|_| {}),
             last_progress: Instant::now(),
+            read_fraction: 0.0,
             audio: None,
+            voice_skipped: 0,
+            voice_error: None,
         }
     }
 }
@@ -222,10 +546,15 @@ fn event_int(event: &GameEvent<'_>, name: &str) -> Option<i32> {
 
 impl MatchObserver {
     fn report_progress(&mut self, tick: u32) -> ObserverResult {
-        ensure!(!self.cancel.load(Ordering::Relaxed), "Operation cancelled");
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(fatal(CANCELLED));
+        }
         if self.last_progress.elapsed() >= Duration::from_millis(100) {
-            (self.progress)(if self.total_ticks > 0 && tick > 0 && tick != u32::MAX {
+            let recorded = tick > 0 && tick != u32::MAX;
+            (self.progress)(if recorded && self.total_ticks > 0 {
                 (tick as f32 / self.total_ticks as f32).clamp(0.0, 0.999)
+            } else if recorded && self.read_fraction > 0.0 {
+                self.read_fraction.clamp(0.0, 0.999)
             } else {
                 -1.0
             });
@@ -234,9 +563,30 @@ impl MatchObserver {
         Ok(())
     }
 
+    /// Part of the stream was skipped. A score that differs afterwards is not
+    /// a round that was seen being won, so nothing is compared across the gap.
+    fn lose_continuity(&mut self) {
+        self.previous_scores = None;
+    }
+
+    /// Decoding restarted from a full snapshot at the current tick, after a
+    /// gap before which the game had counted `starts_before` round starts.
+    fn regain_continuity(&mut self, ctx: &source2_demo::Context, starts_before: Option<u32>) {
+        self.snapshot(ctx);
+        if self.round_starts.is_none() || self.round_starts != starts_before {
+            // A round began inside the gap, and with it went the event that
+            // says when. This tick is the earliest the round was observed.
+            self.current_round_start = ctx.tick();
+            if self.live && !self.warmup {
+                self.current_round = self.game.completed_rounds.map(|n| n + 1);
+            }
+        }
+    }
+
     fn snapshot(&mut self, ctx: &source2_demo::Context) {
         if let Ok(rules) = ctx.entities().get_by_class_name("CCSGameRulesProxy") {
             self.warmup = flag(rules, "m_pGameRules.m_bWarmupPeriod").unwrap_or(false);
+            self.round_starts = uint(rules, "m_pGameRules.m_nRoundStartCount");
         }
         let controllers: Vec<_> = ctx
             .entities()
@@ -395,14 +745,16 @@ impl Observer for MatchObserver {
         self.report_progress(ctx.tick())?;
         if kind == EDemoCommands::DemFileHeader {
             let header = CDemoFileHeader::decode(bytes)?;
-            ensure!(
-                header
-                    .game
-                    .as_deref()
-                    .is_none_or(|game| game.is_empty() || matches!(game, "csgo" | "cs2")),
-                "This demo records {}, not Counter-Strike 2",
-                header.game()
-            );
+            if header
+                .game
+                .as_deref()
+                .is_some_and(|game| !game.is_empty() && !matches!(game, "csgo" | "cs2"))
+            {
+                return Err(fatal(format!(
+                    "This demo records {}, not Counter-Strike 2",
+                    header.game()
+                )));
+            }
             self.game.game_build = header.build_num().max(0) as u32;
             self.game.network_protocol = header.patch_version.and_then(|v| u32::try_from(v).ok());
             self.game.map = header
@@ -447,8 +799,17 @@ impl Observer for MatchObserver {
             }
             SvcMessages::SvcVoiceData => {
                 if let Some(audio) = &mut self.audio {
-                    let msg = CSvcMsgVoiceData::decode(bytes)?;
-                    audio.push(msg, ctx.tick(), self.current_round, self.game.tick_interval)?;
+                    // A voice message that does not decode costs that message,
+                    // not the entity state: it is left out and counted.
+                    let pushed = CSvcMsgVoiceData::decode(bytes)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|msg| {
+                            audio.push(msg, ctx.tick(), self.current_round, self.game.tick_interval)
+                        });
+                    if let Err(error) = pushed {
+                        self.voice_skipped += 1;
+                        self.voice_error.get_or_insert(format!("{error:#}"));
+                    }
                 }
             }
             _ => {}
@@ -522,6 +883,9 @@ impl Observer for MatchObserver {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod damaged;
 
 #[cfg(test)]
 mod tests {

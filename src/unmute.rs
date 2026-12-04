@@ -185,7 +185,17 @@ fn rewrite(
         "Output directory does not exist: {}",
         output.display()
     );
-    files::validate_demo_cancellable(input, &cancel)?;
+    // The parser reads what a damaged demo still holds; a rewrite must not.
+    // Its output would pass for a sound demo while carrying the damage, or
+    // while missing what the source never had.
+    files::recognise_demo(input)?;
+    files::validate_demo_cancellable(input, &cancel).map_err(|error| {
+        if cancel.load(Ordering::Relaxed) {
+            error
+        } else {
+            error.context("No unmuted copy was written: that needs a complete, undamaged demo")
+        }
+    })?;
     let before = files::stamp(input)?;
 
     let file = OpenOptions::new()

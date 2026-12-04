@@ -5,6 +5,7 @@ use crate::proto::{
 };
 use crate::proto::{CDemoFileInfo, EDemoCommands, Message};
 use crate::stream::bits::BitsReader;
+use crate::stream::decompress_snappy;
 use crate::stream::msg::{MessageReader, OuterMessage, ReplayInfoReader};
 use crate::stream::reader::{SeekableReader, SliceReader};
 use std::io::{Read, Seek};
@@ -23,10 +24,14 @@ impl MessageReader for SliceReader<'_> {
         let msg_type = EDemoCommands::try_from(cmd & !(EDemoCommands::DemIsCompressed as i32))?;
         let msg_compressed = cmd & EDemoCommands::DemIsCompressed as i32 != 0;
 
+        if size as usize > self.remaining_bytes() {
+            return Err(ParserError::Truncated {
+                needed: u64::from(size),
+                available: self.remaining_bytes() as u64,
+            });
+        }
         let buf = if msg_compressed {
-            let buf = self.read_bytes(size);
-            let mut decoder = snap::raw::Decoder::new();
-            decoder.decompress_vec(&buf)?
+            decompress_snappy(&self.read_bytes(size))?
         } else {
             self.read_bytes(size)
         };
@@ -100,9 +105,10 @@ impl<'a> ReplayInfoReader for SliceReader<'a> {
         }
 
         let mut reader = SliceReader::new(&source_data[offset..]);
-        Ok(CDemoFileInfo::decode(
-            reader.read_next_message()?.unwrap().buf.as_slice(),
-        )?)
+        let Some(message) = reader.read_next_message()? else {
+            return Err(ParserError::ReplayEncodingError);
+        };
+        Ok(CDemoFileInfo::decode(message.buf.as_slice())?)
     }
 
     #[cfg(feature = "deadlock")]
@@ -151,10 +157,15 @@ impl<R: Read + Seek> MessageReader for SeekableReader<R> {
         let msg_compressed = cmd & EDemoCommands::DemIsCompressed as i32 != 0;
 
         let raw_bytes = self.read_bytes(size);
+        if raw_bytes.len() != size as usize {
+            return Err(ParserError::Truncated {
+                needed: u64::from(size),
+                available: raw_bytes.len() as u64,
+            });
+        }
 
         let buf = if msg_compressed {
-            let mut decoder = snap::raw::Decoder::new();
-            decoder.decompress_vec(&raw_bytes)?
+            decompress_snappy(&raw_bytes)?
         } else {
             raw_bytes
         };

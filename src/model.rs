@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
-pub const PARSER_VERSION: &str = "source2-demo-0.5.10/sdm-6";
+pub const PARSER_VERSION: &str = "source2-demo-0.5.10/sdm-7";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -116,6 +116,54 @@ pub struct MatchData {
     pub rounds: Vec<Round>,
     pub completed_rounds: Option<u32>,
     pub warnings: Vec<String>,
+    /// Set when the demo could not be read from start to finish. Everything
+    /// else in this struct is then what was actually observed in the readable
+    /// part: nothing is extrapolated to the missing part. `None` for a demo
+    /// that was read up to its end marker, and for libraries saved before
+    /// partial reads existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial: Option<PartialRead>,
+}
+
+/// Why and how far a damaged or unfinished demo was read.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartialRead {
+    /// The first problem met. Later ones are covered by `reason`.
+    pub kind: PartialKind,
+    /// One or two plain sentences: what is wrong and what was done about it.
+    pub reason: String,
+    /// Last demo tick that was decoded.
+    pub last_tick: u32,
+    /// Share of the file that was decoded, `0.0..=1.0`. The file counts as
+    /// large as its header says it should be, so half a download reads `0.5`.
+    /// An unfinished recording declares no size and reads close to `1.0`.
+    pub file_fraction: f32,
+    /// Share of the recorded ticks that was decoded, `0.0..=1.0`. Known only
+    /// when the closing metadata survived, which a cut-off file has lost.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_fraction: Option<f32>,
+    /// Damaged stretches that were skipped, with decoding resumed at the next
+    /// full snapshot after each.
+    pub skipped_sections: u32,
+    /// Demo ticks inside those skipped stretches.
+    pub skipped_ticks: u32,
+    /// Whether the end marker was reached. `false` means the match may have
+    /// continued past `last_tick`.
+    pub reached_end: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartialKind {
+    /// The file stops before the recording does: an interrupted download or
+    /// copy, or a recording that was never closed.
+    #[default]
+    Truncated,
+    /// Bytes inside the file are not what a recorder writes.
+    Corrupted,
+    /// The decoder crashed on a command. Damaged data is the usual cause; a
+    /// CS2 update this build does not understand is the other.
+    DecoderPanic,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -294,6 +342,44 @@ mod tests {
                 .expect("json")
                 .contains("comm_mute_flags")
         );
+    }
+
+    #[test]
+    fn matches_saved_before_partial_reads_load_as_complete() {
+        let saved = r#"{"parser_version":"source2-demo-0.5.10/sdm-6","map":"de_nuke",
+            "ticks":89546,"warnings":["No final metadata block recorded"]}"#;
+        let game: MatchData = serde_json::from_str(saved).expect("sdm-6 match");
+        assert_eq!(game.partial, None);
+        assert_eq!(game.ticks, 89546);
+        assert!(
+            !serde_json::to_string(&game)
+                .expect("json")
+                .contains("partial")
+        );
+
+        let partial = MatchData {
+            partial: Some(PartialRead {
+                kind: PartialKind::Corrupted,
+                reason: "Damaged data".into(),
+                last_tick: 1200,
+                file_fraction: 0.5,
+                recording_fraction: Some(0.25),
+                skipped_sections: 1,
+                skipped_ticks: 64,
+                reached_end: true,
+            }),
+            ..game
+        };
+        let json = serde_json::to_string(&partial).expect("json");
+        let loaded: MatchData = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(loaded.partial, partial.partial);
+        // A field added to PartialRead later must not break today's libraries.
+        let older: MatchData =
+            serde_json::from_str(r#"{"partial":{"kind":"DecoderPanic","last_tick":7}}"#)
+                .expect("sparse partial");
+        let read = older.partial.expect("partial");
+        assert_eq!(read.kind, PartialKind::DecoderPanic);
+        assert_eq!((read.last_tick, read.recording_fraction), (7, None));
     }
 
     #[test]
